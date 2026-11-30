@@ -221,9 +221,29 @@ def emit(frame: dict) -> None:
         rest = lines[1].strip() if len(lines) > 1 else ""
     else:
         app, title, rest = app_name or "桌面", summary or "", body or ""
-    # 短信由 MAP 通道负责，ANCS 里的“信息”镜像跳过，避免同一条显示两遍
-    if app in ("信息", "Messages", "短信") and app_name.lower() == "blueferry":
-        return
+    # ANCS 的短信镜像：app 形如 "💬 10687071507000114281"，正文在 summary。
+    # 原先这里直接丢弃（以为 MAP 会补上），但 MAP 常常滞后或没同步，
+    # 结果新短信落成 source=app、内容全在 title，UI 就没有验证码/回复按钮。
+    if app_name.lower() == "blueferry":
+        num = re.match(r"^[^\d]*(\d{5,20})$", (app or "").strip())
+        if num or app in ("信息", "Messages", "短信"):
+            number = num.group(1) if num else ""
+            if not number:
+                m2 = re.match(r"^(\d{5,20})\D", (title or ""))
+                number = m2.group(1) if m2 else ""
+            sms_rec = {
+                "ts": now(),
+                "source": "sms",
+                "app": "短信",
+                "icon": app_icon or "",
+                "title": number or "短信",
+                "body": (title + ("\n" + rest if rest else "")).strip(),
+                "sender": number,
+            }
+            append([sms_rec])
+            forward_async(sms_rec)
+            log(f"短信(ANCS) <- {sms_rec['title']} | {sms_rec['body'][:20]}")
+            return
     rec = {
         "ts": now(),
         "source": "app",
@@ -503,14 +523,15 @@ def publish_status(sms: Sms) -> bool:
     except Exception:
         sms.iface = None
     seen = read_seen()
-    unread = sum(1 for r in recent(500) if int(r.get("ts", 0)) > seen)
+    rows = recent(500)          # 每 2 秒调两次就是白读一遍文件，合成一次
+    unread = sum(1 for r in rows if int(r.get("ts", 0)) > seen)
     battery = st.get("phone_battery_level")
     write_status({
         "connected": connected,
         "map": map_ok,
         "ancs": ancs_ok,
         "unread": unread,
-        "total": len(recent(500)),
+        "total": len(rows),
         "battery": battery if isinstance(battery, int) else None,
         "battery_source": st.get("phone_battery_source") or "",
         "attach": st.get("phone_reconnect_state") or "",
@@ -526,12 +547,14 @@ def main() -> int:
     threading.Thread(target=monitor_thread, daemon=True).start()
     sms = Sms()
     sms.connect()
-    GLib.idle_add(sms.fetch_history)
+    # 坑：GLib 回调返回 True 表示“再排期一次”。fetch/fetch_history 内部 return True
+    # 是给定时器语义用的，直接喂给 idle_add 会变成永不停歇的空转循环（实测 16% CPU）。
+    GLib.idle_add(lambda: (sms.fetch_history(), False)[1])
     GLib.timeout_add(15000, sms.fetch)
 
     calls = CallLog()
     calls.connect()
-    GLib.idle_add(calls.fetch)
+    GLib.idle_add(lambda: (calls.fetch(), False)[1])
     GLib.timeout_add(10000, calls.fetch)
     GLib.timeout_add_seconds(2, lambda: (publish_status(sms), True)[1])
     publish_status(sms)

@@ -81,9 +81,34 @@ def load_json(path: Path, default):
         return default
 
 
+# 老数据里短信被当成 App 通知存下来（app="💬 1068…"、正文全在 title），
+# 这里补回 sms 语义，验证码/回复按钮才认得出来。
+_SMS_APP = re.compile(r"^[^\d]*(\d{5,20})$")
+_hist_cache: dict = {"key": None, "rows": []}
+
+
+def normalize_sms(r: dict) -> dict:
+    if r.get("source") != "app":
+        return r
+    m = _SMS_APP.match((r.get("app") or "").strip())
+    if not m:
+        return r
+    number = m.group(1)
+    body = (r.get("body") or "").strip() or (r.get("title") or "").strip()
+    return {**r, "source": "sms", "app": "短信", "title": number,
+            "body": body, "sender": number}
+
+
 def load_history() -> list[dict]:
     if not HISTORY.exists():
         return []
+    try:
+        st = HISTORY.stat()
+        ckey = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    if _hist_cache["key"] == ckey:          # 文件没变就直接复用，别每 3 秒重解析
+        return _hist_cache["rows"]
     rows = []
     for line in HISTORY.read_text(encoding="utf-8").splitlines()[-3000:]:
         line = line.strip()
@@ -94,19 +119,20 @@ def load_history() -> list[dict]:
         except Exception:
             continue
     rows.sort(key=lambda r: r.get("ts", 0), reverse=True)
-    # 同一内容 60 秒内只留一条，避免 ANCS 镜像与 MAP 重复
-    out, seen = [], []
+    # 同一内容 60 秒内只留一条，避免 ANCS 镜像与 MAP 重复。
+    # 用 dict 而不是 list 线性扫：3000 行时是 O(n) 而不是 O(n²)。
+    seen: dict[tuple, int] = {}
+    out = []
     for r in rows:
-        key = (r.get("body", "")[:120], r.get("title", "")[:60])
-        dup = False
-        for k, ts in seen:
-            if k == key and abs(ts - r.get("ts", 0)) <= 60:
-                dup = True
-                break
-        if dup:
+        k = (r.get("body", "")[:120], r.get("title", "")[:60])
+        ts = r.get("ts", 0)
+        prev = seen.get(k)
+        if prev is not None and abs(prev - ts) <= 60:
             continue
-        seen.append((key, r.get("ts", 0)))
-        out.append(r)
+        seen[k] = ts
+        out.append(normalize_sms(r))
+    _hist_cache["key"] = ckey
+    _hist_cache["rows"] = out
     return out
 
 
@@ -123,9 +149,21 @@ def markup_body(text: str) -> str:
 
 
 def extract_code(r: dict) -> str | None:
-    """只从正文里取验证码；号码行（title）不参与，避免把服务号码截成验证码。"""
-    m = CODE_PATTERN.search(r.get("body") or "")
-    return m.group(1) if m else None
+    """正文优先，其次 title——ANCS 镜像的短信正文是落在 title 里的。"""
+    for field in ("body", "title"):
+        m = CODE_PATTERN.search(html.unescape(r.get(field) or ""))
+        if m:
+            return m.group(1)
+    return None
+
+
+def reply_target(r: dict) -> str:
+    """回复目标号码：sender 优先；ANCS 类的老记录号码在 title 里。"""
+    for field in ("sender", "title"):
+        val = (r.get(field) or "").strip()
+        if re.fullmatch(r"\d{5,20}", val):
+            return val
+    return ""
 
 
 def fmt_time(ts: int) -> str:
@@ -240,6 +278,9 @@ class App(Gtk.Window):
         # ------------------------------------------------------------ 列表
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        # 关闭“按内容自然宽度”协商：wrap 的 label 会把布局宽度反馈给
+        # ScrolledWindow，形成 测量→重排→再测量 的循环，白烧 30%+ CPU。
+        sw.set_propagate_natural_width(True)
         self.listbox = Gtk.ListBox()
         self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
         sw.add(self.listbox)
@@ -254,8 +295,11 @@ class App(Gtk.Window):
         self.reload(force=True)
         self.mark_seen()
         GLib.timeout_add_seconds(3, self.tick)
+        # 注意：GLib 回调返回 True 表示“再排期一次”。refresh_media 内部 return True
+        # 是给 20s 定时器用的，直接喂给 idle_add 会变成永不停止的空转循环
+        # （每轮都走一次 D-Bus introspection，实测烧掉 35% CPU）。
         GLib.timeout_add_seconds(20, self.refresh_media)  # BlueFerry 对 Media1 有速率限制
-        GLib.idle_add(self.refresh_media)
+        GLib.idle_add(lambda: (self.refresh_media(), False)[1])
 
     # ------------------------------------------------------------ 窗口行为
     def center_on_primary(self):
@@ -387,7 +431,10 @@ class App(Gtk.Window):
             title.get_style_context().add_class("title")
         title.set_xalign(0)
         title.set_line_wrap(True)
-        title.set_line_wrap_mode(Pango.WrapMode.CHAR)   # 允许任意位置断行，压住最小宽度
+        # WORD_CHAR 而不是 CHAR：CHAR 模式下行尾字符的矩形会正好压在分配边界上，
+        # 拖选拖到边界就漏掉最后一个字（只能跨行才能带进来）。
+        title.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        title.set_margin_end(3)
         title.set_selectable(True)
         box.pack_start(title, False, False, 0)
 
@@ -406,9 +453,10 @@ class App(Gtk.Window):
             body.get_style_context().add_class("body")
             body.set_xalign(0)
             body.set_line_wrap(True)
-            body.set_line_wrap_mode(Pango.WrapMode.CHAR)
+            body.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
             body.set_selectable(True)
             body.set_max_width_chars(36)
+            body.set_margin_end(3)
             box.pack_start(body, False, False, 0)
 
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -419,11 +467,12 @@ class App(Gtk.Window):
             btn.set_relief(Gtk.ReliefStyle.NONE)
             btn.connect("clicked", self.on_copy_code, code, btn)
             actions.pack_start(btn, False, False, 0)
-        if (r.get("sender") or "").strip() and r.get("source") in ("sms", "sms_sent"):
+        target = reply_target(r)
+        if target and r.get("source") in ("sms", "sms_sent"):
             reply = Gtk.Button(label="回复")
             reply.get_style_context().add_class("replybtn")
             reply.set_relief(Gtk.ReliefStyle.NONE)
-            reply.set_tooltip_text(f"给 {r.get('sender')} 发短信")
+            reply.set_tooltip_text(f"给 {target} 发短信")
             reply.connect("clicked", self.on_reply, r)
             actions.pack_start(reply, False, False, 0)
         if actions.get_children():
@@ -456,7 +505,7 @@ class App(Gtk.Window):
         dlg.destroy()
 
     def on_reply(self, btn: Gtk.Button, r: dict):
-        recipient = (r.get("sender") or "").strip()
+        recipient = reply_target(r)
         if not recipient:
             return
         dlg = Gtk.Dialog(title="回复短信", transient_for=self, modal=True)
@@ -491,19 +540,27 @@ class App(Gtk.Window):
         self.reload(force=True)
 
     # ------------------------------------------------------------ 媒体
+    _ifaces: dict = {}
+
     def _blueferry(self, iface_name: str):
+        """缓存 Interface：每次新建都会重跑一遍 introspection（解析 XML，阻塞主线程）。"""
+        cached = self._ifaces.get(iface_name)
+        if cached is not None:
+            return cached
         import dbus
 
         bus = dbus.SessionBus()
         obj = bus.get_object("io.weirdware.BlueFerry", "/io/weirdware/BlueFerry")
-        return dbus.Interface(obj, "io.weirdware.BlueFerry." + iface_name)
+        iface = dbus.Interface(obj, "io.weirdware.BlueFerry." + iface_name)
+        self._ifaces[iface_name] = iface
+        return iface
 
     def media_command(self, cmd: str):
         try:
             self._blueferry("Media1").SendMediaCommand(cmd)
         except Exception:
             pass  # 速率限制或未连接，静默
-        GLib.timeout_add(700, self.refresh_media)
+        GLib.timeout_add(700, lambda: (self.refresh_media(), False)[1])
         return False
 
     def refresh_media(self):
@@ -527,6 +584,9 @@ class App(Gtk.Window):
         if not self.rows:
             return
         newest = max(int(r.get("ts", 0)) for r in self.rows)
+        if getattr(self, "_seen_ts", None) == newest:
+            return                      # 没新消息就别每 3 秒重写一次文件
+        self._seen_ts = newest
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         tmp = SEEN.with_suffix(".tmp")
         tmp.write_text(json.dumps({"ts": newest}), encoding="utf-8")
@@ -536,10 +596,14 @@ class App(Gtk.Window):
 def main() -> int:
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         os.environ.setdefault("DISPLAY", ":0")
+    if os.environ.get("PN_DEBUG_STACK"):
+        import faulthandler
+        import signal
+        faulthandler.register(signal.SIGUSR1)
     app = App()
     app.connect("destroy", Gtk.main_quit)
     app.show_all()
-    app.center_on_primary()
+    GLib.timeout_add(200, lambda: (app.center_on_primary(), False)[1])
     app.empty.set_visible(not app.rows)
     Gtk.main()
     return 0

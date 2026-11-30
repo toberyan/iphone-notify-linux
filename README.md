@@ -28,7 +28,7 @@ collector/phone-notify-collect     常驻：订阅 ANCS 通知、轮询 MAP 短�
 | 通话记录 | CallHistory1 | 来电/呼出/未接，未接红色标记；首次需 `UnlockStorage` 解锁 keyring |
 | 手机电量 | Messages1.GetStatus | 面板状态栏 + 托盘 tooltip |
 | 媒体控制 | Media1 | 面板顶部出现播放条（仅 iPhone 正在播放时） |
-| 验证码 | — | 自动识别「验证码/code」后的 4~8 位数字，一键只复制数字 |
+| 验证码 | — | 自动识别「验证码/code」后的 4~8 位数字（正文和标题都扫），一键只复制数字 |
 | 搜索 / 筛选 | — | 关键词搜索 + 一级分类（全部/短信/电话/未接来电/应用通知） |
 | 远端推送 | — | webhook / ntfy / bark，实时事件转发 |
 
@@ -115,6 +115,15 @@ systemctl --user restart dde-shell@DDE.service
   要背景色/渐变必须用 `Gtk.EventBox`。
 - 无装饰窗口里 `Gtk.Popover` 会被点击事件的 grab 时序立刻关掉，`Gtk.Menu` 才稳定。
 - 窗口客户区按 iPhone 面板比例 `2622:1206`（1:2.175）定尺寸，400×870。
+- **`GLib.idle_add(fn)` 的回调返回 True 会无限重新排期**。把内部 `return True`（定时器语义）
+  的函数直接喂进去，就变成永不停止的空转循环：面板因此烧掉 35% CPU、采集器 16%。
+  统一用 `lambda: (fn(), False)[1]` 包一层，`timeout_add` 才用 True 续期。
+- 每 3 秒的 tick 里 `load_history()` 必须带 mtime 缓存 + O(n) 去重：3000 行时
+  原来每轮 80ms（主线程卡顿），现在是 0.02ms。
+- 短信在 ANCS 通道里的 app 名是 `💬 <号码>`，正文塞在 summary。如果只按
+  `("信息","Messages","短信")` 过滤并丢弃 ANCS 侧，MAP 一滞后就会落成
+  `source=app`、`body` 为空，验证码/回复按钮全部消失——必须把这种镜像归一化成
+  `source=sms` 并补 `sender`。
 
 ## 许可
 
