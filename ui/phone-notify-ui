@@ -124,13 +124,16 @@ def load_history() -> list[dict]:
     seen: dict[tuple, int] = {}
     out = []
     for r in rows:
+        # 先归一化再算去重键：同一条短信的 ANCS 镜像（app=💬 号码、正文在 title）
+        # 和 MAP 记录（title=号码、body=正文）只有归一化后才会撞成同一个 key。
+        r = normalize_sms(r)
         k = (r.get("body", "")[:120], r.get("title", "")[:60])
         ts = r.get("ts", 0)
         prev = seen.get(k)
-        if prev is not None and abs(prev - ts) <= 60:
+        if prev is not None and abs(prev - ts) <= 600:
             continue
         seen[k] = ts
-        out.append(normalize_sms(r))
+        out.append(r)
     _hist_cache["key"] = ckey
     _hist_cache["rows"] = out
     return out
@@ -603,7 +606,9 @@ def main() -> int:
     app = App()
     app.connect("destroy", Gtk.main_quit)
     app.show_all()
-    GLib.timeout_add(200, lambda: (app.center_on_primary(), False)[1])
+    # 窗口 map 之后才认位置，200ms 有时太早（会被 WM 放到屏幕角落）
+    for delay in (120, 400, 900):
+        GLib.timeout_add(delay, lambda: (app.center_on_primary(), False)[1])
     app.empty.set_visible(not app.rows)
     Gtk.main()
     return 0

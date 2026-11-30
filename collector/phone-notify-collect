@@ -412,7 +412,9 @@ class Sms:
             for r in reversed(fresh):
                 forward_async(r)
                 log(f"短信 <- {r['title']} | {r['body'][:20]}")
-        return False
+        # 必须返回 True：这是 timeout_add 的回调，返回 False 会让 MAP 短信轮询
+        # 只跑一次就永久停掉（表现为“新短信一直不出现”）。
+        return True
 
 
 # ---------------------------------------------------------------- 状态
@@ -550,7 +552,8 @@ def main() -> int:
     # 坑：GLib 回调返回 True 表示“再排期一次”。fetch/fetch_history 内部 return True
     # 是给定时器语义用的，直接喂给 idle_add 会变成永不停歇的空转循环（实测 16% CPU）。
     GLib.idle_add(lambda: (sms.fetch_history(), False)[1])
-    GLib.timeout_add(15000, sms.fetch)
+    # 再包一层 True，避免内部再出现 return False 时定时器静默停掉
+    GLib.timeout_add(15000, lambda: (sms.fetch(), True)[1])
 
     calls = CallLog()
     calls.connect()
