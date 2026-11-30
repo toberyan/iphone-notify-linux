@@ -468,7 +468,8 @@ class App(Gtk.Window):
             btn = Gtk.Button(label=f"复制验证码 {code}")
             btn.get_style_context().add_class("codebtn")
             btn.set_relief(Gtk.ReliefStyle.NONE)
-            btn.connect("clicked", self.on_copy_code, code, btn)
+            # clicked 回调第一个参数就是按钮本身，不能再把 btn 当 user_data 传一遍
+            btn.connect("clicked", self.on_copy_code, code)
             actions.pack_start(btn, False, False, 0)
         target = reply_target(r)
         if target and r.get("source") in ("sms", "sms_sent"):

@@ -124,6 +124,9 @@ systemctl --user restart dde-shell@DDE.service
   `("信息","Messages","短信")` 过滤并丢弃 ANCS 侧，MAP 一滞后就会落成
   `source=app`、`body` 为空，验证码/回复按钮全部消失——必须把这种镜像归一化成
   `source=sms` 并补 `sender`。
+- `dbus-monitor` 输出字符串时不转义，正文里的换行会变成一行无缩进的文本。
+  解析帧时不能把无缩进行一律当成消息边界（会把 QQ 邮箱、多行群消息整条丢掉），
+  要以 `method call time=` 判断新消息，未闭合的 `string "` 持续拼到收尾引号。
 
 ## 许可
 

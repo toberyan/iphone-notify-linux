@@ -165,25 +165,46 @@ def write_status(payload: dict) -> None:
 
 
 # ---------------------------------------------------------------- 通知解析
-_STR = re.compile(r'^string "(.*)"$')
+_STR_PREFIX = 'string "'
+# dbus-monitor 每条消息的起始行（带 time= 才可能是续行正文，不误判）
+_MSG_START = ("method call time=", "method return time=", "error time=", "signal time=")
 
 
 def parse_monitor(stream) -> None:
-    """解析 dbus-monitor 文本流，抽出 Notify 的 app_name/icon/summary/body。"""
+    """解析 dbus-monitor 文本流，抽出 Notify 的 app_name/icon/summary/body。
+
+    dbus-monitor 对字符串是原样输出的：正文里的换行会变成一行不带缩进的
+    文本。早先的解析器把这种行当成消息边界，整帧直接丢弃——QQ 邮箱、多行
+    群消息、通话提醒里的"手机\\n来电"因此永远不落盘。这里把没读到闭合
+    引号的 string 持续拼到闭合为止；即使某行正文恰好以引号结尾被提前闭合，
+    无缩进的后续行也会拼回最后一个字符串。
+    """
     cur = None
     arrays = 0
+    open_idx = -1          # >= 0：正在跨行读取 strings 里的第几项
     for raw in stream:
         line = raw.rstrip("\n")
-        if "member=Notify" in line and line.startswith("method call"):
-            cur, arrays = {"strings": []}, 0
+        if line.startswith(_MSG_START):
+            # 新消息头。上一条若还没走到第二个 array 的右括号就说明不完整，丢弃
+            if "member=Notify" in line and "interface=org.freedesktop.Notifications" in line:
+                cur, arrays, open_idx = {"strings": []}, 0, -1
+            else:
+                cur, arrays, open_idx = None, 0, -1
             continue
         if cur is None:
+            continue
+        if open_idx >= 0:
+            cur["strings"][open_idx] += "\n" + line
+            if line.endswith('"'):
+                cur["strings"][open_idx] = cur["strings"][open_idx][:-1]
+                open_idx = -1
             continue
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip())
         if indent == 0:
-            cur = None
+            if cur["strings"]:
+                cur["strings"][-1] += "\n" + line
             continue
         body = line.strip()
         if indent == 3:
@@ -193,13 +214,17 @@ def parse_monitor(stream) -> None:
             if body == "]":
                 if arrays >= 2:
                     emit(cur)
-                    cur = None
+                    cur, arrays, open_idx = None, 0, -1
                 continue
             if arrays:
                 continue
-            m = _STR.match(body)
-            if m:
-                cur["strings"].append(m.group(1))
+            if body.startswith(_STR_PREFIX):
+                value = body[len(_STR_PREFIX):]
+                if value.endswith('"'):
+                    value = value[:-1]
+                else:
+                    open_idx = len(cur["strings"])
+                cur["strings"].append(value)
         else:
             continue
 
