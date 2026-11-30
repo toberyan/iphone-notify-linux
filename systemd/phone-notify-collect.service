@@ -1,0 +1,14 @@
+[Unit]
+Description=iPhone notification collector (ANCS via libnotify + MAP SMS)
+After=blueferry.service
+PartOf=blueferry.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/phone-notify-collect
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

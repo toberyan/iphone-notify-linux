@@ -1,0 +1,549 @@
+#!/usr/bin/python3
+"""phone-notify-ui — 查看 iPhone 通知历史（GTK3）。
+
+普通桌面窗口，客户区按 iPhone 屏幕比例（2622:1206）取 400×870。
+数据来自 phone-notify-collect 落盘的 history.jsonl。
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+
+HOME = Path.home()
+STATE_DIR = HOME / ".local/state/phone-notify"
+DATA_DIR = HOME / ".local/share/phone-notify"
+HISTORY = DATA_DIR / "history.jsonl"
+STATUS = STATE_DIR / "status.json"
+SEEN = STATE_DIR / "seen.json"
+
+# 一级分类筛选：不再按具体 App 细分
+FIXED_FILTERS = [("全部", "__all__"), ("短信", "短信"), ("电话", "__call__"),
+                 ("未接来电", "__missed__"), ("应用通知", "__app__")]
+# 只认“验证码/动态码/code”后面紧跟的数字，避免把 15 位服务号码的一部分当成验证码
+CODE_PATTERN = re.compile(r"(?:验证码|检验码|动态码|校验码|code)\s*[^0-9]{0,8}(\d{4,8})", re.I)
+
+# 客户区按 iPhone 面板比例 2622:1206 定尺寸
+WIN_W = 400
+WIN_H = round(WIN_W * 2622 / 1206)      # 870
+
+CSS = ("""
+window { background: #f4f5f7; }
+scrolledwindow, scrolledwindow viewport, listbox { background: #ffffff; }
+.topbar { background: #ffffff; border-bottom: 1px solid #e3e6eb; }
+.topbar label, .topbar button, .topbar entry { font-size: 13px; }
+listbox row { background: #ffffff; border-bottom: 1px solid #e8ecf2; }
+listbox row:hover { background: #f7f9fc; }
+listbox row:selected { background: #e3edfd; }
+.row { padding: 13px 16px; }
+.app { font-size: 12.5px; font-weight: 600; color: #1a6ee0; }
+.title { font-size: 15px; font-weight: 600; color: #14171a; }
+.number { font-size: 12.5px; color: #5b6470; font-family: monospace; }
+.body { font-size: 14px; color: #3c434d; }
+.time { font-size: 11.5px; font-weight: 500; color: #6b7280; }
+.clock { font-size: 13px; font-weight: 600; color: #1f2937; }
+.empty { color: #6b7280; font-size: 13px; }
+button.copybtn { font-size: 11px; color: #7d8794; padding: 1px 6px; border-radius: 4px;
+                 background: #f2f4f7; border: 1px solid #e2e6ec; }
+button.copybtn:hover { color: #1a6ee0; background: #e8f0fe; border-color: #c7dcfb; }
+button.codebtn { font-size: 11px; font-weight: 600; color: #b2410c; padding: 2px 9px;
+                 border-radius: 4px; background: #fdf1e7; border: 1px solid #f3d2ba; }
+button.codebtn:hover { background: #fbe3d2; }
+button.replybtn { font-size: 11px; color: #0f7b46; padding: 2px 9px; border-radius: 4px;
+                  background: #edfaf3; border: 1px solid #c5ead8; }
+button.replybtn:hover { background: #dcf5e9; }
+.mediabar { background: #f1f5fc; border-bottom: 1px solid #dbe6f7; }
+.medianow { font-size: 12px; color: #1f2937; }
+button.mediabtn { font-size: 12px; padding: 1px 6px; color: #24456f;
+                  background: #ffffff; border: 1px solid #d3e0f2; border-radius: 4px; }
+button.mediabtn:hover { background: #e8f0fd; }
+button.filterbtn { background: #f2f4f7; border: 1px solid #dfe4ea; border-radius: 7px;
+                   padding: 2px 8px; font-size: 12px; color: #37414d; }
+button.filterbtn:hover { background: #e8f0fe; border-color: #c7dcfb; color: #1a6ee0; }
+""").encode()
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def load_history() -> list[dict]:
+    if not HISTORY.exists():
+        return []
+    rows = []
+    for line in HISTORY.read_text(encoding="utf-8").splitlines()[-3000:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    rows.sort(key=lambda r: r.get("ts", 0), reverse=True)
+    # 同一内容 60 秒内只留一条，避免 ANCS 镜像与 MAP 重复
+    out, seen = [], []
+    for r in rows:
+        key = (r.get("body", "")[:120], r.get("title", "")[:60])
+        dup = False
+        for k, ts in seen:
+            if k == key and abs(ts - r.get("ts", 0)) <= 60:
+                dup = True
+                break
+        if dup:
+            continue
+        seen.append((key, r.get("ts", 0)))
+        out.append(r)
+    return out
+
+
+def markup_body(text: str) -> str:
+    """正文转 Pango markup：转义特殊字符，验证码加粗高亮（只认紧跟在关键词后的数字）。"""
+    t = html.unescape((text or "").strip())   # 源头可能已转义过一次（微信/夸克推送常见）
+    m = CODE_PATTERN.search(t)
+    if not m:
+        return html.escape(t)
+    s, e = m.span(1)
+    return (html.escape(t[:s])
+            + '<b><span foreground="#c2410c">' + html.escape(t[s:e]) + "</span></b>"
+            + html.escape(t[e:]))
+
+
+def extract_code(r: dict) -> str | None:
+    """只从正文里取验证码；号码行（title）不参与，避免把服务号码截成验证码。"""
+    m = CODE_PATTERN.search(r.get("body") or "")
+    return m.group(1) if m else None
+
+
+def fmt_time(ts: int) -> str:
+    if not ts:
+        return ""
+    d = datetime.fromtimestamp(ts)
+    today = datetime.now().date()
+    if d.date() == today:
+        return d.strftime("%H:%M")
+    if (today - d.date()).days == 1:
+        return d.strftime("昨天 %H:%M")
+    return d.strftime("%m-%d %H:%M")
+
+
+def send_sms(recipient: str, body: str) -> str:
+    """通过 BlueFerry 的 MAP 会话发短信；返回 transfer_path，失败抛异常。"""
+    import dbus
+
+    bus = dbus.SessionBus()
+    obj = bus.get_object("io.weirdware.BlueFerry", "/io/weirdware/BlueFerry")
+    iface = dbus.Interface(obj, "io.weirdware.BlueFerry.Messages1")
+    return str(iface.Send(recipient, body))
+
+
+class App(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="iPhone 通知")
+        self.set_default_size(WIN_W, WIN_H)
+        self.set_size_request(340, 520)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+
+        self.rows: list[dict] = []
+        self.filter_value = "__all__"
+        self.keyword = ""
+        self.fingerprint = None
+
+        style = Gtk.CssProvider()
+        style.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            self.get_screen(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.connect("key-press-event", self.on_key)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(root)
+
+        # ------------------------------------------------------------ 顶栏
+        topbar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        topbar.get_style_context().add_class("topbar")
+        topbar.set_border_width(10)
+
+        line1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.status = Gtk.Label(label="…")
+        self.status.set_xalign(0)
+        self.status.set_ellipsize(3)
+        self.status.set_max_width_chars(24)
+        line1.pack_start(self.status, True, True, 0)
+        self.clock = Gtk.Label(label=datetime.now().strftime("%H:%M"))
+        self.clock.get_style_context().add_class("clock")
+        line1.pack_end(self.clock, False, False, 0)
+        refresh = Gtk.Button(label="⟳")
+        refresh.set_relief(Gtk.ReliefStyle.NONE)
+        refresh.set_tooltip_text("刷新")
+        refresh.connect("clicked", lambda *_: self.reload(force=True))
+        line1.pack_end(refresh, False, False, 0)
+        topbar.pack_start(line1, False, False, 0)
+
+        line2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text("搜索通知…")
+        self.search.set_max_width_chars(10)
+        self.search.connect("search-changed", self.on_search)
+        line2.pack_start(self.search, True, True, 0)
+        # 用 Button+Gtk.Menu 而不是 ComboBoxText：后者最小宽度被内部选项撑到 293px，
+        # 会把整个窗口顶宽，破坏屏幕比例。
+        self.filter_btn = Gtk.Button(label="全部")
+        self.filter_btn.set_size_request(84, -1)
+        self.filter_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.filter_btn.get_style_context().add_class("filterbtn")
+        self.filter_btn.connect("clicked", self.on_filter_clicked)
+        line2.pack_end(self.filter_btn, False, False, 0)
+        self.menu = Gtk.Menu()
+        for label, value in FIXED_FILTERS:
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", self.on_filter_pick, value, label)
+            self.menu.append(item)
+        self.menu.show_all()
+        topbar.pack_start(line2, False, False, 0)
+        root.pack_start(topbar, False, False, 0)
+
+        # ------------------------------------------------------------ 媒体条
+        self.media_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.media_bar.get_style_context().add_class("mediabar")
+        self.media_bar.set_border_width(7)
+        self.media_bar.set_no_show_all(True)
+        self.media_label = Gtk.Label(label="")
+        self.media_label.set_xalign(0)
+        self.media_label.set_ellipsize(3)
+        self.media_label.get_style_context().add_class("medianow")
+        self.media_bar.pack_start(self.media_label, True, True, 0)
+        for text, cmd, tip in [("⏮", "previous", "上一首"), ("⏯", "toggle", "播放/暂停"),
+                               ("⏭", "next", "下一首")]:
+            b = Gtk.Button(label=text)
+            b.set_relief(Gtk.ReliefStyle.NONE)
+            b.set_tooltip_text(tip)
+            b.get_style_context().add_class("mediabtn")
+            b.connect("clicked", lambda _w, c=cmd: self.media_command(c))
+            self.media_bar.pack_end(b, False, False, 0)
+        root.pack_start(self.media_bar, False, False, 0)
+
+        # ------------------------------------------------------------ 列表
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        sw.add(self.listbox)
+        root.pack_start(sw, True, True, 0)
+
+        self.empty = Gtk.Label(label="暂无通知\n连接手机后，短信、来电与 App 通知会出现在这里")
+        self.empty.get_style_context().add_class("empty")
+        self.empty.set_justify(Gtk.Justification.CENTER)
+        self.empty.set_margin_top(40)
+        root.pack_start(self.empty, False, False, 0)
+
+        self.reload(force=True)
+        self.mark_seen()
+        GLib.timeout_add_seconds(3, self.tick)
+        GLib.timeout_add_seconds(20, self.refresh_media)  # BlueFerry 对 Media1 有速率限制
+        GLib.idle_add(self.refresh_media)
+
+    # ------------------------------------------------------------ 窗口行为
+    def center_on_primary(self):
+        """set_position(CENTER) 在双屏下会跑到副屏，这里显式居中到主屏。"""
+        screen = self.get_screen()
+        geo = screen.get_monitor_geometry(screen.get_primary_monitor())
+        self.move(geo.x + (geo.width - WIN_W) // 2, geo.y + (geo.height - WIN_H) // 2)
+
+    def on_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    # ------------------------------------------------------------ 过滤 / 刷新
+    def tick(self):
+        win = self.get_window()
+        if self.get_visible() and win is not None and win.is_visible():
+            self.reload()
+            self.mark_seen()
+            now_hm = datetime.now().strftime("%H:%M")
+            if self.clock.get_text() != now_hm:
+                self.clock.set_text(now_hm)
+        return True
+
+    def on_search(self, entry):
+        self.keyword = entry.get_text().strip().lower()
+        self.reload(force=True)
+
+    def on_filter_clicked(self, _btn):
+        self.menu.popup_at_widget(self.filter_btn, Gdk.Gravity.SOUTH_WEST,
+                                  Gdk.Gravity.NORTH_WEST, None)
+
+    def on_filter_pick(self, _item, value: str, label: str):
+        self.filter_value = value
+        self.filter_btn.set_label(label)
+        self.reload(force=True)
+
+    def matches(self, r: dict) -> bool:
+        """只按一级分类过滤，不再细分到具体 App。"""
+        f = self.filter_value
+        if f == "短信":
+            if r.get("source") not in ("sms", "sms_sent"):
+                return False
+        elif f == "__call__":
+            if r.get("source") != "call":
+                return False
+        elif f == "__missed__":
+            if r.get("direction") != "missed":
+                return False
+        elif f == "__app__":
+            if r.get("source") != "app":
+                return False
+        if self.keyword:
+            blob = f"{r.get('app','')} {r.get('title','')} {r.get('body','')}".lower()
+            if self.keyword not in blob:
+                return False
+        return True
+
+    def reload(self, force: bool = False):
+        st = load_json(STATUS, {})
+        batt = st.get("battery")
+        batt_txt = f'  <span foreground="#4b5563">{batt}%</span>' if isinstance(batt, int) else ""
+        if st.get("connected"):
+            warn = ""
+            if not st.get("map"):
+                warn += '  <span foreground="#c62f2f">短信✗</span>'
+            if not st.get("ancs"):
+                warn += '  <span foreground="#c62f2f">通知✗</span>'
+            self.status.set_markup(
+                '<span foreground="#1f9d55" weight="bold">● 已连接</span>' + warn + batt_txt)
+            self.status.set_tooltip_text(
+                f"短信通道：{'可用' if st.get('map') else '不可用'}   "
+                f"应用通知：{'可用' if st.get('ancs') else '不可用'}   "
+                f"电量：{batt if isinstance(batt, int) else '—'}")
+        else:
+            self.status.set_markup(
+                '<span foreground="#c62f2f" weight="bold">○ 未连接 iPhone</span>')
+
+        history = load_history()
+        rows = [r for r in history if self.matches(r)]
+        fp = tuple((r.get("ts"), r.get("title"), r.get("body")) for r in rows[:200])
+        if not force and fp == self.fingerprint:
+            return
+        self.fingerprint = fp
+        self.rows = rows
+
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+        for r in rows[:200]:
+            self.listbox.add(self.build_row(r))
+        self.listbox.show_all()
+        self.empty.set_visible(not rows)
+
+    # ------------------------------------------------------------ 行渲染
+    def build_row(self, r: dict) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        box.get_style_context().add_class("row")
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        is_sent = r.get("source") == "sms_sent"
+        is_call = r.get("source") == "call"
+        app = Gtk.Label(label=("已发送 · " if is_sent else "") + (r.get("app") or "通知"))
+        app.get_style_context().add_class("app")
+        app.set_xalign(0)
+        app.set_ellipsize(3)
+        app.set_max_width_chars(18)
+        top.pack_start(app, True, True, 0)
+
+        copy = Gtk.Button(label="复制")
+        copy.get_style_context().add_class("copybtn")
+        copy.set_relief(Gtk.ReliefStyle.NONE)
+        copy.set_tooltip_text("复制这条通知")
+        copy.connect("clicked", self.on_copy, r)
+        top.pack_end(copy, False, False, 0)
+
+        t = Gtk.Label(label=fmt_time(int(r.get("ts", 0))))
+        t.get_style_context().add_class("time")
+        top.pack_end(t, False, False, 0)
+        box.pack_start(top, False, False, 0)
+
+        title_text = html.unescape(r.get("title") or "")
+        title = Gtk.Label(label=title_text)
+        if title_text.isdigit() and len(title_text) >= 11:
+            title.get_style_context().add_class("number")
+            title.set_ellipsize(3)
+            title.set_max_width_chars(20)
+        else:
+            title.get_style_context().add_class("title")
+        title.set_xalign(0)
+        title.set_line_wrap(True)
+        title.set_line_wrap_mode(Pango.WrapMode.CHAR)   # 允许任意位置断行，压住最小宽度
+        title.set_selectable(True)
+        box.pack_start(title, False, False, 0)
+
+        body_text = r.get("body") or ""
+        if is_call and r.get("address"):
+            body_text = f"{body_text} · {r['address']}"
+        if body_text:
+            body = Gtk.Label()
+            if is_call:
+                missed = r.get("direction") == "missed"
+                color = "#c62f2f" if missed else ("#1a6ee0" if r.get("direction") == "incoming" else "#5b6470")
+                weight = ' weight="bold"' if missed else ""
+                body.set_markup(f'<span foreground="{color}"{weight}>{html.escape(body_text)}</span>')
+            else:
+                body.set_markup(markup_body(body_text))
+            body.get_style_context().add_class("body")
+            body.set_xalign(0)
+            body.set_line_wrap(True)
+            body.set_line_wrap_mode(Pango.WrapMode.CHAR)
+            body.set_selectable(True)
+            body.set_max_width_chars(36)
+            box.pack_start(body, False, False, 0)
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        code = extract_code(r)
+        if code and not is_sent:
+            btn = Gtk.Button(label=f"复制验证码 {code}")
+            btn.get_style_context().add_class("codebtn")
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.connect("clicked", self.on_copy_code, code, btn)
+            actions.pack_start(btn, False, False, 0)
+        if (r.get("sender") or "").strip() and r.get("source") in ("sms", "sms_sent"):
+            reply = Gtk.Button(label="回复")
+            reply.get_style_context().add_class("replybtn")
+            reply.set_relief(Gtk.ReliefStyle.NONE)
+            reply.set_tooltip_text(f"给 {r.get('sender')} 发短信")
+            reply.connect("clicked", self.on_reply, r)
+            actions.pack_start(reply, False, False, 0)
+        if actions.get_children():
+            box.pack_start(actions, False, False, 0)
+        return box
+
+    # ------------------------------------------------------------ 动作
+    def flash(self, btn: Gtk.Button, text: str = "已复制"):
+        old = btn.get_label()
+        btn.set_label(text)
+        GLib.timeout_add(1200, lambda: (btn.set_label(old), False)[1])
+
+    def on_copy(self, btn: Gtk.Button, r: dict):
+        text = "\n".join(x for x in [(r.get("title") or "").strip(),
+                                     (r.get("body") or "").strip()] if x)
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1)
+        self.flash(btn, "已复制")
+
+    def on_copy_code(self, btn: Gtk.Button, code: str):
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(code, -1)
+        self.flash(btn, "✓ 已复制")
+
+    def toast(self, title: str, detail: str, error: bool = False):
+        dlg = Gtk.MessageDialog(
+            transient_for=self, flags=0,
+            message_type=Gtk.MessageType.ERROR if error else Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK, text=title)
+        dlg.format_secondary_text(detail)
+        dlg.run()
+        dlg.destroy()
+
+    def on_reply(self, btn: Gtk.Button, r: dict):
+        recipient = (r.get("sender") or "").strip()
+        if not recipient:
+            return
+        dlg = Gtk.Dialog(title="回复短信", transient_for=self, modal=True)
+        dlg.add_buttons("取消", Gtk.ResponseType.CANCEL, "发送", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        content = dlg.get_content_area()
+        content.set_spacing(8)
+        tip = Gtk.Label(label=f"发送给 {recipient}")
+        tip.set_xalign(0)
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("短信内容…")
+        entry.set_width_chars(32)
+        entry.connect("activate", lambda *_: dlg.response(Gtk.ResponseType.OK))
+        content.pack_start(tip, False, False, 8)
+        content.pack_start(entry, False, False, 8)
+        dlg.show_all()
+        resp = dlg.run()
+        text = entry.get_text().strip()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK or not text:
+            return
+        try:
+            path = send_sms(recipient, text)
+        except Exception as exc:
+            self.toast("发送失败", f"{exc}\n\n检查手机是否已连接、iPhone 是否已授权信息访问。", error=True)
+            return
+        rec = {"ts": int(time.time()), "source": "sms_sent", "app": "短信", "icon": "",
+               "title": recipient, "body": text, "sender": recipient, "transfer_path": path}
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with HISTORY.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self.reload(force=True)
+
+    # ------------------------------------------------------------ 媒体
+    def _blueferry(self, iface_name: str):
+        import dbus
+
+        bus = dbus.SessionBus()
+        obj = bus.get_object("io.weirdware.BlueFerry", "/io/weirdware/BlueFerry")
+        return dbus.Interface(obj, "io.weirdware.BlueFerry." + iface_name)
+
+    def media_command(self, cmd: str):
+        try:
+            self._blueferry("Media1").SendMediaCommand(cmd)
+        except Exception:
+            pass  # 速率限制或未连接，静默
+        GLib.timeout_add(700, self.refresh_media)
+        return False
+
+    def refresh_media(self):
+        data = {}
+        try:
+            data = json.loads(str(self._blueferry("Media1").GetNowPlaying()))
+        except Exception:
+            self.media_bar.hide()
+            return True
+        if not data.get("available"):
+            self.media_bar.hide()
+            return True
+        title = (data.get("title") or "").strip() or "未知曲目"
+        artist = (data.get("artist") or "").strip()
+        state = "▶" if data.get("playing") else "⏸"
+        self.media_label.set_text(f"{state} {title}" + (f" — {artist}" if artist else ""))
+        self.media_bar.show_all()
+        return True
+
+    def mark_seen(self):
+        if not self.rows:
+            return
+        newest = max(int(r.get("ts", 0)) for r in self.rows)
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = SEEN.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ts": newest}), encoding="utf-8")
+        tmp.replace(SEEN)
+
+
+def main() -> int:
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        os.environ.setdefault("DISPLAY", ":0")
+    app = App()
+    app.connect("destroy", Gtk.main_quit)
+    app.show_all()
+    app.center_on_primary()
+    app.empty.set_visible(not app.rows)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
