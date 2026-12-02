@@ -45,6 +45,12 @@ LOCK = threading.Lock()
 
 MAX_HISTORY = 4000
 DEDUP_WINDOW = 60
+# ANCS 每次重建订阅（LE 掉线重连、静默链路恢复）都会让 iOS 把通知中心里的
+# 历史通知重新推一遍。重放事件的 UID 属于新会话，libnotify 侧也拿不到 UID，
+# 只能按内容判重；重放会持续几十秒到几分钟，用这个窗口把重放挡在历史之外。
+REPLAY_WINDOW = 300
+_replay = {"until": 0.0, "seen": set()}
+_ancs = {"subscribed": None}
 
 
 def log(msg: str) -> None:
@@ -150,11 +156,21 @@ def trim() -> None:
 def recent(limit: int = 3000) -> list[dict]:
     if not HISTORY.exists():
         return []
+    # 采集线程正在追加时可能读到半行；一条坏行不该让整次读取返回空
+    # （重放窗口靠这里建去重集合，空集合等于完全不去重）。
     try:
         lines = HISTORY.read_text(encoding="utf-8").splitlines()[-limit:]
-        return [json.loads(x) for x in lines if x.strip()]
     except Exception:
         return []
+    rows = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    return rows
 
 
 def write_status(payload: dict) -> None:
@@ -277,13 +293,48 @@ def emit(frame: dict) -> None:
         "title": title,
         "body": rest,
     }
+    # 重放窗口内：内容与历史里任何一条 App 通知相同就是 iOS 的补发，不是新通知。
+    # 不能无条件按内容去重——同一个联系人先后发两条一样的内容是两条新消息。
+    if time.monotonic() < _replay["until"]:
+        key = _app_key(rec)
+        if key in _replay["seen"]:
+            log(f"忽略历史重放 <- {rec['app']} | {rec['title'][:20]}")
+            return
+        _replay["seen"].add(key)
     last = _last_app_rec()
-    if last and last.get("title") == rec["title"] and last.get("body") == rec["body"] \
+    if last and last.get("app") == rec["app"] and last.get("title") == rec["title"] \
+            and last.get("body") == rec["body"] \
             and rec["ts"] - last.get("ts", 0) <= DEDUP_WINDOW:
         return
     append([rec])
+    # 缓存必须立刻指向刚写入的这条，否则 5 秒内的下一条会拿旧记录比较：
+    # 同一内容 0.5 秒内来两次（iOS Added+Modified、App 重复推送）都会落盘。
+    _last_rec_cache["rec"] = rec
+    _last_rec_cache["at"] = now()
     forward_async(rec)
     log(f"app 通知 <- {rec['app']} | {rec['title'][:20]}")
+
+
+def _app_key(rec: dict) -> tuple[str, str, str]:
+    return (rec.get("app") or "", rec.get("title") or "", rec.get("body") or "")
+
+
+def start_replay_window() -> None:
+    """ANCS 重新订阅后进入重放抑制窗口，以历史内容作为去重集合。"""
+    rows = recent(4000)
+    _replay["seen"] = {_app_key(r) for r in rows if r.get("source") == "app"}
+    _replay["until"] = time.monotonic() + REPLAY_WINDOW
+    log(f"ANCS 重新订阅：{REPLAY_WINDOW}s 内按内容去重历史重放"
+        f"（{len(_replay['seen'])} 条已知内容）")
+
+
+def note_ancs_subscription(st: dict) -> None:
+    """轮询 GetStatus 时检测 ANCS 订阅 false→true，开启重放窗口。"""
+    sub = bool(st.get("ancs_subscribed"))
+    prev = _ancs["subscribed"]
+    _ancs["subscribed"] = sub
+    if prev is False and sub:
+        start_replay_window()
 
 
 _last_rec_cache: dict = {"rec": None, "at": 0}
@@ -547,6 +598,8 @@ def publish_status(sms: Sms) -> bool:
             map_ok = bool(st.get("map"))
             ancs_ok = bool(st.get("ancs"))
             connected = map_ok or ancs_ok
+            # 订阅重建 = 一轮新的 ANCS 会话，iOS 会紧接着重放通知中心。
+            note_ancs_subscription(st)
     except Exception:
         sms.iface = None
     seen = read_seen()

@@ -127,6 +127,14 @@ systemctl --user restart dde-shell@DDE.service
 - `dbus-monitor` 输出字符串时不转义，正文里的换行会变成一行无缩进的文本。
   解析帧时不能把无缩进行一律当成消息边界（会把 QQ 邮箱、多行群消息整条丢掉），
   要以 `method call time=` 判断新消息，未闭合的 `string "` 持续拼到收尾引号。
+- **ANCS 重放**：LE 掉线重连或静默链路恢复时 BlueFerry 会重建 ANCS 订阅，iOS 立刻
+  把通知中心里的历史通知重新推一遍（BlueFerry 0.9.1 按设计保留，见上游 #336）。
+  重放事件的 UID 属于新会话、libnotify 侧也拿不到 UID，只能按内容判重。采集器在
+  `GetStatus().ancs_subscribed` 由 false 变 true 后开 300 秒窗口，窗口内
+  `(app,title,body)` 与历史任一条相同就丢弃；窗口外相同内容仍算新通知。
+  不做这个窗口，一次重连就会把几百条旧通知按到达时间（重放时刻）写进历史。
+- ANCS 本身没有通知原始时间，历史里的 `ts` 是到达时间；重放窗口外的补发
+  （例如手机离线期间产生的通知）无法还原原始时间。
 
 ## 许可
 
